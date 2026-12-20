@@ -288,6 +288,7 @@ impl State {
                         self,
                         &seat,
                         &event.device(),
+                        event.key_code(),
                     );
 
                     let keycode = event.key_code();

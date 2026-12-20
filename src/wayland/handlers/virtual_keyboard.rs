@@ -3,7 +3,10 @@
 use crate::{config::xkb_config_to_wl, input::InputBackendId, state::State};
 use smithay::{
     backend::input::{InputBackend, InputEvent},
-    input::{Seat, keyboard::KeymapFileId},
+    input::{
+        Seat,
+        keyboard::{Keycode, KeymapFileId, ModifiersState},
+    },
     wayland::{
         input_method::InputMethodSeat,
         virtual_keyboard::{
@@ -43,9 +46,18 @@ pub fn update_virtual_keyboard_keymap<B: InputBackend>(
     state: &mut State,
     seat: &Seat<State>,
     device: &B::Device,
+    keycode: Keycode,
 ) where
     <B as InputBackend>::Device: 'static,
 {
+    // Do not switch keymaps on lock keys: update_xkb_state() replays held
+    // keys as fresh presses, which toggles CapsLock/NumLock a second time.
+    const CAPSLOCK: u32 = 58 + 8; // evdev keycode + 8
+    const NUMLOCK: u32 = 69 + 8;
+    if keycode == Keycode::new(CAPSLOCK) || keycode == Keycode::new(NUMLOCK) {
+        return;
+    }
+
     let Some(keyboard) = seat.get_keyboard() else {
         return;
     };
@@ -67,20 +79,47 @@ pub fn update_virtual_keyboard_keymap<B: InputBackend>(
         // Activate new virtual keyboard keymap
         (Some(keymap), _) => {
             let id = keymap.id();
+            let old_modifiers = keyboard.modifier_state();
             if let Err(err) = keyboard.set_keymap_from_keymap_file(state, keymap) {
                 error!(?err, "Failed to apply virtual keyboard keymap");
             }
             *active_virtual_keyboard_keymap = Some(id);
+            restore_locked_modifiers(state, &keyboard, old_modifiers);
         }
         // Restore system keymap from config
         (None, _) => {
             let conf = state.common.config.xkb_config();
+            let old_modifiers = keyboard.modifier_state();
             if let Err(err) = keyboard.set_xkb_config(state, xkb_config_to_wl(&conf)) {
                 error!(?err, "Failed to load provided xkb config");
             }
             *active_virtual_keyboard_keymap = None;
+            restore_locked_modifiers(state, &keyboard, old_modifiers);
         }
     }
+}
+
+/// Switching keymaps builds a brand-new XKB state and only replays currently
+/// pressed keys, so locked modifiers (CapsLock/NumLock) are silently cleared.
+fn restore_locked_modifiers(
+    state: &mut State,
+    keyboard: &smithay::input::keyboard::KeyboardHandle<State>,
+    old: ModifiersState,
+) {
+    let new = keyboard.modifier_state();
+    if old.caps_lock == new.caps_lock && old.num_lock == new.num_lock {
+        return;
+    }
+
+    let old_masks = old.serialized;
+    keyboard.with_xkb_state(state, |mut context| {
+        context.set_modifier_mask(
+            old_masks.depressed,
+            old_masks.latched,
+            old_masks.locked,
+            old_masks.layout_effective,
+        );
+    });
 }
 
 impl VirtualKeyboardHandler for State {
